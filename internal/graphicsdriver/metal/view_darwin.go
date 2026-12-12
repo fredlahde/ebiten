@@ -34,6 +34,16 @@ import (
 // At least, this should work with MacBook Pro 2020 (Intel) and MacBook Pro 2023 (M3).
 const maximumDrawableCount = 3
 
+// displayLinkDrawable is a drawable handed from the CAMetalDisplayLink delegate callback to the
+// rendering thread.
+type displayLinkDrawable struct {
+	drawable ca.MetalDrawable
+
+	// done is sent to when the rendering thread finishes using the drawable.
+	// done is buffered so that sending never blocks, even after the callback stops waiting.
+	done chan struct{}
+}
+
 type view struct {
 	window uintptr
 
@@ -97,10 +107,10 @@ type view struct {
 	runOnMainThread func(f func())
 
 	// The following members are used only with CAMetalDisplayLink.
-	drawableCh               chan ca.MetalDrawable
-	drawableDoneCh           chan struct{}
-	drawableTimer            *time.Timer
-	drawableFromDisplayLink  bool
+	drawableCh    chan displayLinkDrawable
+	drawableTimer *time.Timer
+	// drawableDone is the done channel of the drawable from the display link in use, or nil.
+	drawableDone             chan<- struct{}
 	metalDisplayLinkRunLoop  cocoa.NSRunLoop
 	metalDisplayLinkDelegate objc.ID
 

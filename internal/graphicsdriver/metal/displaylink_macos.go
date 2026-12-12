@@ -98,9 +98,42 @@ func isCAMetalDisplayLinkAvailable() bool {
 
 var class_EbitengineCAMetalDisplayLinkDelegate objc.Class
 
+const (
+	// displayLinkHandOffTimeout is how long the delegate callback waits for the rendering thread
+	// to take a drawable. This matches the time nextDrawable waits for a drawable.
+	displayLinkHandOffTimeout = 100 * time.Millisecond
+
+	// displayLinkUsageTimeout is how long the delegate callback waits for the rendering thread to
+	// finish using a drawable it took. Rendering a frame normally takes far less than this.
+	displayLinkUsageTimeout = time.Second
+)
+
+// displayLinkHandOff sends d to ch and reports whether it is sent before the timeout.
+func displayLinkHandOff(ch chan<- displayLinkDrawable, d displayLinkDrawable, timeout time.Duration) bool {
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case ch <- d:
+		return true
+	case <-t.C:
+		return false
+	}
+}
+
+// displayLinkWaitDone reports whether done is received from before the timeout.
+func displayLinkWaitDone(done <-chan struct{}, timeout time.Duration) bool {
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case <-done:
+		return true
+	case <-t.C:
+		return false
+	}
+}
+
 func (v *view) initCAMetalDisplayLink() error {
-	v.drawableCh = make(chan ca.MetalDrawable)
-	v.drawableDoneCh = make(chan struct{})
+	v.drawableCh = make(chan displayLinkDrawable)
 	v.metalDisplayLinkRunLoop = createThreadWithRunLoop()
 
 	c, err := objc.RegisterClass(
@@ -129,8 +162,28 @@ func (v *view) initCAMetalDisplayLink() error {
 					if drawable == (ca.MetalDrawable{}) {
 						return
 					}
-					v.drawableCh <- drawable
-					<-v.drawableDoneCh
+
+					// Never block this callback indefinitely. While the callback runs, Core Animation holds a
+					// lock of the display link, and the main thread waits for that lock when the display
+					// configuration changes, e.g. when a display is added at waking from sleep
+					// (+[CALocalDisplay notifyDisplayAdded:] -> CA::Display::DisplayLinkItem::update_link).
+					// The rendering thread doesn't take a drawable while it skips presenting, e.g. while the
+					// window is hidden, and the game loop needs the main thread to proceed. Waiting without a
+					// timeout here deadlocks the main thread, the game loop and this callback.
+					d := displayLinkDrawable{
+						drawable: drawable,
+						done:     make(chan struct{}, 1),
+					}
+					if !displayLinkHandOff(v.drawableCh, d, displayLinkHandOffTimeout) {
+						// Nobody wants a drawable now. Drop it; the display link provides a new one at the
+						// next update.
+						return
+					}
+					if !displayLinkWaitDone(d.done, displayLinkUsageTimeout) {
+						// The rendering thread keeps the drawable, e.g. across frames that are not presented.
+						// The drawable is retained by the rendering thread and stays usable and presentable.
+						slog.Debug("metal: a drawable from CAMetalDisplayLink is still in use after the timeout")
+					}
 				},
 			},
 		},
@@ -175,10 +228,7 @@ func (v *view) updateMetalDisplayLink() {
 		// If a drawable from the display link is still in use, the delegate callback that delivered it is
 		// blocked until the drawable usage finishes. Unblock the callback. The drawable remains usable and
 		// presentable.
-		if v.drawableFromDisplayLink {
-			v.drawableFromDisplayLink = false
-			v.drawableDoneCh <- struct{}{}
-		}
+		v.finishDrawableUsage()
 
 		done := make(chan struct{})
 		b := objc.NewBlock(func(block objc.Block) {
@@ -196,8 +246,8 @@ func (v *view) updateMetalDisplayLink() {
 	loop:
 		for {
 			select {
-			case <-v.drawableCh:
-				v.drawableDoneCh <- struct{}{}
+			case d := <-v.drawableCh:
+				d.done <- struct{}{}
 			case <-done:
 				break loop
 			}
@@ -353,8 +403,9 @@ func (v *view) nextDrawable() ca.MetalDrawable {
 		defer v.drawableTimer.Stop()
 		for {
 			select {
-			case d := <-v.drawableCh:
-				v.drawableFromDisplayLink = true
+			case dd := <-v.drawableCh:
+				d := dd.drawable
+				v.drawableDone = dd.done
 				// The display link creates a drawable before invoking the delegate callback, so the
 				// drawable might have a stale size when the drawable size has just been changed e.g.
 				// by window resizing. Skip such a drawable and wait for one with the new size (#3478).
@@ -394,9 +445,10 @@ func (v *view) nextDrawable() ca.MetalDrawable {
 }
 
 func (v *view) finishDrawableUsage() {
-	if !v.drawableFromDisplayLink {
+	if v.drawableDone == nil {
 		return
 	}
-	v.drawableFromDisplayLink = false
-	v.drawableDoneCh <- struct{}{}
+	// done is buffered, so this doesn't block even when the delegate callback stopped waiting.
+	v.drawableDone <- struct{}{}
+	v.drawableDone = nil
 }
